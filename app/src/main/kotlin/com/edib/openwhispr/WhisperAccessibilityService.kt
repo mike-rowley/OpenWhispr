@@ -22,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.text.InputType
 import android.text.TextUtils
 import android.util.Log
@@ -95,6 +96,11 @@ class WhisperAccessibilityService : AccessibilityService() {
      * clipboard, chosen from the long-press panel. A plain tap is NONE. */
     private enum class ClipboardMode { NONE, PREPEND, APPEND }
     private var clipboardMode = ClipboardMode.NONE
+
+    // Each stop-and-transcribe is one job; cancelDictation bumps the counter
+    // so the cancelled job's result is dropped (see postForJob).
+    @Volatile private var jobId = 0
+    private var lastTapAt = 0L
 
     private var state = State.IDLE
     private var overlayView: FrameLayout? = null
@@ -807,10 +813,51 @@ class WhisperAccessibilityService : AccessibilityService() {
     // --- State machine ---
 
     private fun onTap() {
+        // A second tap within the double-tap timeout cancels whatever the
+        // first one set going. Single taps aren't delayed to wait for it:
+        // tap one acts at once (start, or stop and transcribe), and a quick
+        // tap two undoes it -- the recording is thrown away, or the
+        // transcription's result is dropped before it's typed.
+        val now = SystemClock.uptimeMillis()
+        val doubleTap = now - lastTapAt <= ViewConfiguration.getDoubleTapTimeout()
+        lastTapAt = if (doubleTap) 0L else now
+        if (doubleTap && state != State.IDLE) {
+            cancelDictation()
+            return
+        }
+
         when (state) {
             State.IDLE -> startRecording()
             State.RECORDING -> stopAndTranscribe()
             State.TRANSCRIBING -> {}
+        }
+    }
+
+    /** Double-tap: abandon the current recording or transcription. Bumping
+     * [jobId] makes postForJob drop any result still on its way back. */
+    private fun cancelDictation() {
+        jobId++
+        if (state == State.RECORDING) {
+            state = State.IDLE // ends the capture loop
+            try {
+                audioRecord?.stop()
+            } catch (e: Exception) {
+                Log.e(TAG, "AudioRecord stop on cancel failed", e)
+            }
+            audioRecord?.release()
+            audioRecord = null
+            pcmStream = null
+        }
+        Log.i(TAG, "Dictation cancelled by double-tap")
+        goIdle()
+        showFeedback("Cancelled", 1500)
+    }
+
+    /** Runs [block] on the main thread only if [job] is still the current
+     * dictation, i.e. it wasn't cancelled while transcribing. */
+    private fun postForJob(job: Int, block: () -> Unit) {
+        handler.post {
+            if (job == jobId) block() else Log.i(TAG, "Dropped the result of a cancelled dictation")
         }
     }
 
@@ -869,6 +916,7 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     private fun stopAndTranscribe() {
+        val job = ++jobId
         state = State.TRANSCRIBING
         setRecordingLook(false) // [ui] white bars + the existing spinner ring
         setBusy(true)
@@ -890,15 +938,15 @@ class WhisperAccessibilityService : AccessibilityService() {
         // missing/unloaded model sent the recording to Groq without notice.
         // Now the audio is discarded and the user is told why.
         if (useLocal && local != null) {
-            transcribeLocal(pcm, local)
+            transcribeLocal(pcm, local, job)
         } else if (useLocal) {
             reset(localUnavailableMessage())
         } else {
-            transcribeApi(pcm)
+            transcribeApi(pcm, job)
         }
     }
 
-    private fun transcribeLocal(pcm: ByteArray, transcriber: LocalTranscriber) {
+    private fun transcribeLocal(pcm: ByteArray, transcriber: LocalTranscriber, job: Int) {
         thread {
             try {
                 // Convert 16-bit PCM bytes to float samples
@@ -914,10 +962,10 @@ class WhisperAccessibilityService : AccessibilityService() {
                 val ms = System.currentTimeMillis() - t0
                 Log.i(TAG, "Local transcription: ${ms}ms, ${samples.size / SAMPLE_RATE}s audio")
 
-                handleTranscriptionResult(text)
+                handleTranscriptionResult(text, job)
             } catch (e: Exception) {
                 Log.e(TAG, "Local transcription failed", e)
-                handler.post {
+                postForJob(job) {
                     toast("Local error: ${e.message}")
                     goIdle()
                 }
@@ -925,16 +973,16 @@ class WhisperAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun transcribeApi(pcm: ByteArray) {
+    private fun transcribeApi(pcm: ByteArray, job: Int) {
         val wav = WavWriter.encode(pcm)
         val apiKey = prefs().getString("api_key", "") ?: ""
         if (apiKey.isBlank()) { reset("Set API key in OpenWispr app"); return }
 
         TranscriberClient.transcribe(wav, apiKey) { result ->
             if (result.text != null && result.text.isNotBlank()) {
-                handleTranscriptionResult(result.text)
+                handleTranscriptionResult(result.text, job)
             } else {
-                handler.post {
+                postForJob(job) {
                     toast("Error: ${result.error ?: "empty transcript"}")
                     goIdle()
                 }
@@ -942,9 +990,9 @@ class WhisperAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun handleTranscriptionResult(text: String?) {
+    private fun handleTranscriptionResult(text: String?, job: Int) {
         if (text.isNullOrBlank()) {
-            handler.post {
+            postForJob(job) {
                 toast("No speech detected")
                 goIdle()
             }
@@ -957,7 +1005,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                 ?: "Whisper Command"
             val instruction = CommandProcessor.extractCommand(text, trigger)
             if (instruction != null) {
-                handleVoiceCommand(instruction)
+                handleVoiceCommand(instruction, job)
                 return
             }
         }
@@ -967,7 +1015,7 @@ class WhisperAccessibilityService : AccessibilityService() {
 
         if (usePostProcessing) {
             if (apiKey.isBlank()) {
-                handler.post {
+                postForJob(job) {
                     toast("Post-processing needs API key. Using raw text.")
                     deliverDictation(text)
                     goIdle()
@@ -979,7 +1027,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             val prompt = PostProcessor.effectivePrompt(customInstructions)
 
             PostProcessor.process(text, prompt, apiKey) { result ->
-                handler.post {
+                postForJob(job) {
                     val cleaned = result.text?.trim()
                     if (cleaned == "EMPTY") {
                         // Model correctly identified filler-only/no-speech audio;
@@ -1005,7 +1053,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                 }
             }
         } else {
-            handler.post {
+            postForJob(job) {
                 deliverDictation(text)
                 goIdle()
             }
@@ -1016,17 +1064,17 @@ class WhisperAccessibilityService : AccessibilityService() {
      * focused field (if anything), sends it plus the spoken instruction to
      * CommandProcessor's whitelisted-transformation prompt, and replaces the
      * field's entire content with the result. */
-    private fun handleVoiceCommand(instruction: String) {
+    private fun handleVoiceCommand(instruction: String, job: Int) {
         val apiKey = prefs().getString("api_key", "") ?: ""
         if (apiKey.isBlank()) {
-            handler.post {
+            postForJob(job) {
                 toast("Voice commands need a Groq API key")
                 goIdle()
             }
             return
         }
         if (instruction.isBlank()) {
-            handler.post {
+            postForJob(job) {
                 toast("No command heard after the trigger phrase")
                 goIdle()
             }
@@ -1036,7 +1084,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         val fieldText = currentFieldText()
 
         CommandProcessor.process(fieldText, instruction, apiKey) { result ->
-            handler.post {
+            postForJob(job) {
                 val out = result.text?.trim()
                 when {
                     out.isNullOrBlank() ->
