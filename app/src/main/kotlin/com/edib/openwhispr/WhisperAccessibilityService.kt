@@ -102,6 +102,11 @@ class WhisperAccessibilityService : AccessibilityService() {
     @Volatile private var jobId = 0
     private var lastTapAt = 0L
 
+    // The PC server's /health answer for the current recording, asked in the
+    // background when recording starts: true/false, or null while unknown.
+    @Volatile private var pcHealth: Boolean? = null
+    @Volatile private var healthCheck = 0
+
     private var state = State.IDLE
     private var overlayView: FrameLayout? = null
     private var overlayShown = false
@@ -888,6 +893,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         pcmStream = ByteArrayOutputStream()
         audioRecord!!.startRecording()
         state = State.RECORDING
+        checkPcServer()
         setBusy(false)
         setRecordingLook(true) // [ui]
         setOpacity(active = true)
@@ -931,6 +937,20 @@ class WhisperAccessibilityService : AccessibilityService() {
 
         if (pcm.isEmpty()) { reset("No audio captured"); return }
 
+        // The user's PC server goes first when one is set and its health
+        // check didn't fail; otherwise straight to the usual engine.
+        val pcRoot = pcServerRoot()
+        if (pcRoot != null && pcHealth != false) {
+            transcribePc(pcm, pcRoot, job)
+        } else {
+            if (pcRoot != null) Log.i(TAG, "PC server health check failed; skipping it")
+            transcribeDefault(pcm, job)
+        }
+    }
+
+    /** The engine chosen in settings: on-device or Groq. Also the fallback
+     * when the PC server can't answer. Main thread. */
+    private fun transcribeDefault(pcm: ByteArray, job: Int) {
         val useLocal = prefs().getBoolean("use_local", true)
         val local = localTranscriber
 
@@ -938,12 +958,59 @@ class WhisperAccessibilityService : AccessibilityService() {
         // missing/unloaded model sent the recording to Groq without notice.
         // Now the audio is discarded and the user is told why.
         if (useLocal && local != null) {
+            noteTranscriber("On-device model")
             transcribeLocal(pcm, local, job)
         } else if (useLocal) {
             reset(localUnavailableMessage())
         } else {
+            noteTranscriber("Groq")
             transcribeApi(pcm, job)
         }
+    }
+
+    // --- The user's PC transcription server, tried before the usual engine ---
+
+    private fun pcServerRoot(): String? =
+        TranscriberClient.normalizeServerUrl(prefs().getString("pc_server_url", ""))
+
+    /** Asks the PC server's /health in the background as recording starts,
+     * so by the time the user stops talking an unreachable PC costs nothing. */
+    private fun checkPcServer() {
+        pcHealth = null
+        val root = pcServerRoot() ?: return
+        val check = ++healthCheck
+        thread {
+            val ok = TranscriberClient.pcHealthy(root)
+            if (check == healthCheck) pcHealth = ok
+            Log.i(TAG, "PC server health: $ok")
+        }
+    }
+
+    private fun transcribePc(pcm: ByteArray, root: String, job: Int) {
+        val wav = WavWriter.encode(pcm)
+        val clean = prefs().getBoolean("pc_server_clean", true)
+        val seconds = pcm.size / (SAMPLE_RATE * 2)
+        TranscriberClient.transcribePc(wav, root, clean, seconds) { outcome ->
+            when (outcome) {
+                // Empty text means nothing was said: that's an answer, so it
+                // ends here rather than going to the fallback.
+                is TranscriberClient.PcOutcome.Text -> {
+                    if (job == jobId) noteTranscriber("Your PC")
+                    handleTranscriptionResult(outcome.text, job)
+                }
+                // postForJob: a cancelled dictation never goes to the fallback.
+                is TranscriberClient.PcOutcome.Failed -> postForJob(job) {
+                    Log.w(TAG, "PC server failed (${outcome.reason}); falling back")
+                    val fallback = if (prefs().getBoolean("use_local", true)) "on-device model" else "Groq"
+                    showFeedback("PC unreachable — using $fallback", 1500)
+                    transcribeDefault(pcm, job)
+                }
+            }
+        }
+    }
+
+    private fun noteTranscriber(name: String) {
+        prefs().edit().putString("last_transcriber", name).apply()
     }
 
     private fun transcribeLocal(pcm: ByteArray, transcriber: LocalTranscriber, job: Int) {

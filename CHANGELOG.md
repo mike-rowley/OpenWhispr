@@ -9,6 +9,10 @@ No internal/process notes (CI changes, release cleanup, repo housekeeping,
 etc.) -- if it wouldn't mean anything to someone who just installed the app,
 it doesn't belong here.
 
+## 3.10.0-fork.9
+- Transcribe with your own PC: set its server's address under Dictation → Engine → "Your PC's server" and each dictation goes there first. When the PC can't be reached (off, asleep, Tailscale off) the app switches to Groq, or to the on-device model in local mode, without waiting, and says so briefly next to the button
+- Option to leave out "um"s and repeated words on your PC's server (on by default)
+
 ## 3.10.0-fork.8
 - Double-tap the floating button to cancel: while recording it throws the recording away, and while it's transcribing nothing gets typed
 

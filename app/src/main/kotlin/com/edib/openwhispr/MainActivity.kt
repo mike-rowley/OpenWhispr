@@ -34,6 +34,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusDotView: View
     private var statusAction: (() -> Unit)? = null
     private lateinit var cloudRowSub: TextView
+    private lateinit var pcRowSub: TextView
     private lateinit var audioRow: LinearLayout
     private lateinit var audioRowSub: TextView
     private lateinit var audioDot: View
@@ -247,7 +248,12 @@ class MainActivity : AppCompatActivity() {
             refresh()
         }
         cloudRowSub = cloudRow.findViewWithTag("subtitle")
-        dictationContainer.addView(group().apply { addView(cloudRow) })
+        val pcRow = settingsRow("Your PC's server", "") { promptPcServer() }
+        pcRowSub = pcRow.findViewWithTag("subtitle")
+        dictationContainer.addView(group().apply {
+            addView(cloudRow)
+            addView(pcRow)
+        })
 
         modelContainer = vertical(0)
         modelContainer.addView(sectionHeader("Local models"))
@@ -630,6 +636,16 @@ class MainActivity : AppCompatActivity() {
         cloudRowSub.text = if (useLocal) "Off: transcribed on this phone"
                            else "On: audio is sent to Groq (needs API key)"
 
+        val pcRoot = TranscriberClient.normalizeServerUrl(prefs().getString("pc_server_url", ""))
+        val fallback = if (useLocal) "this phone's model" else "Groq"
+        pcRowSub.text = if (pcRoot == null) {
+            "Off. Tap to add an address; it's tried before $fallback."
+        } else {
+            val last = prefs().getString("last_transcriber", null)
+            "Tried first, then $fallback when it can't be reached: ${pcRoot.substringAfter("://")}" +
+                (if (last != null) "\nLast dictation: $last" else "")
+        }
+
         refreshAllCards()
         maybeShowBatteryWarning(acc, unrestricted)
     }
@@ -853,6 +869,47 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Save") { _, _ ->
                 prefs().edit().putString("api_key", input.text.toString().trim()).apply()
                 refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptPcServer() {
+        val input = EditText(this).apply {
+            hint = "https://my-pc.example.ts.net:3042"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            setText(prefs().getString("pc_server_url", ""))
+        }
+        val clean = android.widget.CheckBox(this).apply {
+            text = "Leave out \"um\"s and repeated words"
+            isChecked = prefs().getBoolean("pc_server_clean", true)
+        }
+        val container = vertical(dp(24), dp(8)).apply {
+            addView(input)
+            addView(clean)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Your PC's server")
+            .setMessage("An OpenAI-compatible transcription server with no key, e.g. on your PC over Tailscale. " +
+                "Each dictation goes there first; when it can't be reached, the engine above is used. " +
+                "Leave the address empty to turn this off.")
+            .setView(container)
+            .setPositiveButton("Save") { _, _ ->
+                val url = input.text.toString().trim()
+                prefs().edit()
+                    .putString("pc_server_url", url)
+                    .putBoolean("pc_server_clean", clean.isChecked)
+                    .apply()
+                refresh()
+                val root = TranscriberClient.normalizeServerUrl(url) ?: return@setPositiveButton
+                toast("Checking your PC's server...")
+                Thread {
+                    val ok = TranscriberClient.pcHealthy(root)
+                    runOnUiThread {
+                        toast(if (ok) "Your PC's server is reachable and ready"
+                              else "Can't reach your PC's server right now (is Tailscale on?)")
+                    }
+                }.start()
             }
             .setNegativeButton("Cancel", null)
             .show()
